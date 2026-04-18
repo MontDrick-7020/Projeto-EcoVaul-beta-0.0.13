@@ -1,0 +1,225 @@
+import sqlite3
+import time
+import subprocess
+import os
+import shutil
+from urllib.parse import urlparse, parse_qs
+from flask import Flask
+import threading
+
+# ================= CONFIG =================
+DOWNLOAD_DIR = os.path.expanduser("~/Musicas")
+FIREFOX_PATH = os.path.expanduser("~/.mozilla/firefox")
+HISTORICO_FILE = os.path.join(DOWNLOAD_DIR, "baixados.txt")
+
+MAX_GB = 25
+MAX_TIME = 3 * 60 * 60  # 3 horas
+MAX_DOWNLOADS = 1
+
+AUTO_MODE = True
+CONTINUAR_SEM_LIMITE = False
+
+# ================= ESTADO =================
+baixados_ids = set()
+downloads_ativos = []
+
+status = {
+    "downloads": 0,
+    "ultimo_video": "",
+    "tamanho_gb": 0,
+    "rodando": True
+}
+
+# ================= WEB =================
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return f"""
+    <h1>🎧 Auto Downloader</h1>
+    <p>Status: {'Rodando' if status['rodando'] else 'Parado'}</p>
+    <p>Downloads: {status['downloads']}</p>
+    <p>Último vídeo: {status['ultimo_video']}</p>
+    <p>Espaço usado: {status['tamanho_gb']} GB</p>
+    """
+
+def iniciar_web():
+    app.run(port=5000)
+
+# ================= UTIL =================
+def notificar(titulo, mensagem):
+    try:
+        subprocess.Popen(["notify-send", titulo, mensagem])
+    except:
+        print(f"[NOTIF] {titulo}: {mensagem}")
+
+def carregar_historico():
+    if not os.path.exists(HISTORICO_FILE):
+        return set()
+
+    with open(HISTORICO_FILE, "r") as f:
+        return set(linha.strip() for linha in f)
+
+def salvar_id(video_id):
+    with open(HISTORICO_FILE, "a+") as f:
+        f.seek(0)
+        ids = set(linha.strip() for linha in f)
+
+        if video_id not in ids:
+            f.write(video_id + "\n")
+
+def get_firefox_db():
+    for folder in os.listdir(FIREFOX_PATH):
+        if folder.endswith(".default-release"):
+            db_path = os.path.join(FIREFOX_PATH, folder, "places.sqlite")
+            if os.path.exists(db_path):
+                return db_path
+    return None
+
+def extrair_video_id(url):
+    try:
+        return parse_qs(urlparse(url).query).get("v", [None])[0]
+    except:
+        return None
+
+def get_folder_size(path):
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            if os.path.exists(fp):
+                total += os.path.getsize(fp)
+    return total
+
+def decidir_continuar(tipo):
+    if not AUTO_MODE:
+        resp = input(f"{tipo} - continuar? (s/n): ").strip().lower()
+        return resp == "s"
+
+    if tipo == "tempo":
+        return True
+
+    if tipo == "espaco":
+        return CONTINUAR_SEM_LIMITE
+
+    return False
+
+# ================= DOWNLOAD =================
+def baixar_audio(url):
+    global downloads_ativos
+
+    # limpa processos finalizados
+    downloads_ativos = [p for p in downloads_ativos if p.poll() is None]
+
+    if len(downloads_ativos) >= MAX_DOWNLOADS:
+        return
+
+    print("🎵 Baixando:", url)
+
+    cmd = [
+        "yt-dlp",
+        "-f", "bestaudio/best",
+        "-x",
+        "--audio-format", "flac",
+        "--embed-thumbnail",
+        "--add-metadata",
+        "--ignore-errors",
+        "--no-warnings",
+        "--extractor-args", "youtube:player_client=android",
+        "-o", f"{DOWNLOAD_DIR}/%(title)s.%(ext)s",
+        url
+    ]
+
+    processo = subprocess.Popen(cmd)
+    downloads_ativos.append(processo)
+
+# ================= MAIN =================
+def main():
+    global baixados_ids
+
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    baixados_ids = carregar_historico()
+
+    db = get_firefox_db()
+
+    if not db:
+        print("❌ Banco do Firefox não encontrado")
+        return
+
+    print("✅ Sistema iniciado")
+
+    inicio = time.time()
+
+    while True:
+        try:
+            # ⏱️ tempo
+            if time.time() - inicio >= MAX_TIME:
+                notificar("⏱️ Tempo", "3 horas atingidas")
+
+                if decidir_continuar("tempo"):
+                    inicio = time.time()
+                else:
+                    notificar("Encerrado", "Tempo limite")
+                    break
+
+            # 💾 espaço
+            tamanho = get_folder_size(DOWNLOAD_DIR)
+            limite = MAX_GB * 1024 * 1024 * 1024
+
+            status["tamanho_gb"] = round(tamanho / (1024**3), 2)
+
+            if tamanho >= limite:
+                notificar("💾 Limite", "25GB atingidos")
+
+                if decidir_continuar("espaco"):
+                    inicio = time.time()
+                else:
+                    notificar("Encerrado", "Limite de espaço")
+                    break
+
+            # 📚 histórico
+            temp_db = "/tmp/places.sqlite"
+            shutil.copy2(db, temp_db)
+
+            conn = sqlite3.connect(temp_db)
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                SELECT url FROM moz_places
+                ORDER BY last_visit_date DESC
+                LIMIT 20
+            """)
+
+            rows = cursor.fetchall()
+
+            for (url,) in rows:
+                if "youtube.com/watch" not in url:
+                    continue
+
+                if "shorts" in url:
+                    continue
+
+                video_id = extrair_video_id(url)
+
+                if video_id and video_id not in baixados_ids:
+                    status["ultimo_video"] = url
+                    status["downloads"] += 1
+
+                    baixar_audio(url)
+
+                    baixados_ids.add(video_id)
+                    salvar_id(video_id)
+
+            conn.close()
+
+        except Exception as e:
+            print("Erro:", e)
+
+        time.sleep(10)
+
+    status["rodando"] = False
+
+# ================= START =================
+if __name__ == "__main__":
+    threading.Thread(target=iniciar_web, daemon=True).start()
+    main()
