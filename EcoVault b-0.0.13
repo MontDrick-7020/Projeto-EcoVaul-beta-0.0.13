@@ -8,7 +8,7 @@ from flask import Flask
 import threading
 
 # ================= CONFIG =================
-DOWNLOAD_DIR = os.path.expanduser("~/Musicas")
+DOWNLOAD_DIR = os.path.expanduser("~/Músicas")
 FIREFOX_PATH = os.path.expanduser("~/.mozilla/firefox")
 HISTORICO_FILE = os.path.join(DOWNLOAD_DIR, "baixados.txt")
 
